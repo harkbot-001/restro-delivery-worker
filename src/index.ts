@@ -16,15 +16,16 @@ import { config } from "./config.js";
 import {
   deliveryChannel,
   getDeliveryLocation,
+  getRiderLocation,
   locationPayloadSchema,
   processLocationPing,
 } from "./location.js";
 import {
-  checkOrRecordOtpGuard,
-  clearDeliveryCache,
-  otpGuardSchema,
+  clearDeliveryOtpAndLocation,
   otpSyncSchema,
-  syncOtpHash,
+  setDeliveryOtpHash,
+  verifyDeliveryOtp,
+  verifyOtpSchema,
 } from "./otp.js";
 import { quitRedis, subscribeToChannel } from "./redis.js";
 
@@ -94,7 +95,7 @@ async function bootstrap(): Promise<void> {
     });
   });
 
-  // 2. Rider GPS ping ingestion.
+  // 2. Rider GPS ping ingestion (derives riderId from JWT subjectId only).
   app.post("/location", async (request, reply) => {
     const claims = await authenticateRequest(request);
     if (!claims) {
@@ -112,19 +113,44 @@ async function bootstrap(): Promise<void> {
       });
     }
 
-    const result = await processLocationPing(claims.sub, parsed.data);
+    const result = await processLocationPing(claims.subjectId, parsed.data);
+    if (result.status === "rate_limited") {
+      return reply.code(429).send({ code: "RATE_LIMITED" });
+    }
     if (result.status === "dropped") {
       return reply.code(202).send({
-        ok: true,
-        dropped: true,
+        accepted: false,
         reason: result.reason,
       });
     }
 
-    return reply.code(202).send({ ok: true });
+    return reply.code(202).send({ accepted: true });
   });
 
-  // 3. Latest delivery location snapshot.
+  // 3a. Latest rider location snapshot (manager/admin JWT).
+  app.get<{ Params: { riderId: string } }>(
+    "/riders/:riderId/location",
+    async (request, reply) => {
+      const claims = await authenticateRequest(request);
+      if (!claims) {
+        return reply.code(401).send({ error: "Unauthorized" });
+      }
+      if (claims.kind !== "manager" && claims.kind !== "admin") {
+        return reply
+          .code(403)
+          .send({ error: "Forbidden: manager or admin token required" });
+      }
+
+      const snapshot = await getRiderLocation(request.params.riderId);
+      if (!snapshot) {
+        return reply.code(404).send({ error: "Rider location not found or expired" });
+      }
+
+      return reply.code(200).send(snapshot);
+    }
+  );
+
+  // 3b. Latest delivery location snapshot (customer/rider/manager/admin JWT).
   app.get<{ Params: { deliveryId: string } }>(
     "/deliveries/:deliveryId/location",
     async (request, reply) => {
@@ -210,7 +236,7 @@ async function bootstrap(): Promise<void> {
     }
   );
 
-  // 5. Internal HMAC-signed OTP sync / cache clear endpoint.
+  // 5. Internal HMAC-signed OTP sync / clear endpoint (never expose to mobile clients).
   app.post("/internal/otp/sync", async (request, reply) => {
     const verification = verifyWorkerSignature({
       rawBody: request.rawBody ?? "",
@@ -231,16 +257,17 @@ async function bootstrap(): Promise<void> {
     }
 
     if (parsed.data.action === "clear") {
-      await clearDeliveryCache(parsed.data.deliveryId);
-      return reply.code(200).send({ ok: true, action: "cleared" });
+      await clearDeliveryOtpAndLocation(parsed.data.deliveryId);
+      return reply.code(200).send({ ok: true });
     }
 
-    await syncOtpHash(parsed.data.deliveryId, parsed.data.deliveryOtpHash);
-    return reply.code(200).send({ ok: true, action: "synced" });
+    await setDeliveryOtpHash(parsed.data.deliveryId, parsed.data.otpHash);
+    return reply.code(200).send({ ok: true });
   });
 
-  // 6. Rider OTP attempt guard (rate-limit / lockout before hitting Postgres).
-  app.post("/otp/guard", async (request, reply) => {
+  // 6. Rider handover OTP verification with lockout and Postgres fallback.
+  // Never logs plaintext otp or returns otpHash.
+  app.post("/otp/verify", async (request, reply) => {
     const claims = await authenticateRequest(request);
     if (!claims) {
       return reply.code(401).send({ error: "Unauthorized" });
@@ -249,34 +276,35 @@ async function bootstrap(): Promise<void> {
       return reply.code(403).send({ error: "Forbidden: rider token required" });
     }
 
-    const parsed = otpGuardSchema.safeParse(request.body);
+    const parsed = verifyOtpSchema.safeParse(request.body);
     if (!parsed.success) {
       return reply.code(400).send({
-        error: "Invalid OTP guard payload",
+        error: "Invalid OTP verification payload",
         details: parsed.error.flatten().fieldErrors,
       });
     }
 
-    const result = await checkOrRecordOtpGuard(
+    const result = await verifyDeliveryOtp(
       parsed.data.deliveryId,
-      parsed.data.action
+      parsed.data.otp
     );
 
-    if (result.locked) {
-      return reply.code(429).send({
-        code: "OTP_LOCKED",
-        attempts: result.attempts,
-        retryAfterSec: result.retryAfterSec,
-      });
+    switch (result.status) {
+      case "VERIFIED":
+        return reply.code(200).send({ verified: true });
+      case "CACHE_MISS":
+        return reply.code(200).send({ status: "CACHE_MISS" });
+      case "LOCKED":
+        return reply.code(429).send({
+          code: "OTP_LOCKED",
+          retryAfterSec: result.retryAfterSec,
+        });
+      case "INVALID":
+        return reply.code(400).send({
+          code: "INVALID_OTP",
+          attemptsRemaining: result.attemptsRemaining,
+        });
     }
-
-    return reply.code(200).send({
-      ok: true,
-      attempts: result.attempts,
-      cachedHashPresent: result.cachedHashPresent,
-      fallbackAllowed: result.fallbackAllowed,
-      ...(result.degraded ? { degraded: true } : {}),
-    });
   });
 
   startCheckpointFlusher();

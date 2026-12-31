@@ -2,10 +2,10 @@ import crypto from "node:crypto";
 import { jwtVerify, type JWTPayload } from "jose";
 import { config } from "./config.js";
 
-export type UserKind = "rider" | "customer" | "manager";
+export type UserKind = "rider" | "customer" | "manager" | "admin";
 
 export interface AuthClaims {
-  sub: string;
+  subjectId: string;
   kind: UserKind;
   payload: JWTPayload;
 }
@@ -13,7 +13,7 @@ export interface AuthClaims {
 const secretKey = new TextEncoder().encode(config.AUTH_SECRET);
 const REPLAY_WINDOW_SEC = 60;
 
-const ALLOWED_KINDS = new Set<UserKind>(["rider", "customer", "manager"]);
+const ALLOWED_KINDS = new Set<UserKind>(["rider", "customer", "manager", "admin"]);
 
 export async function verifyJwt(token: string): Promise<AuthClaims> {
   const { payload } = await jwtVerify(token, secretKey);
@@ -23,23 +23,26 @@ export async function verifyJwt(token: string): Promise<AuthClaims> {
     throw new Error("Invalid or missing token kind claim");
   }
 
-  const sub =
-    typeof payload.sub === "string" && payload.sub.length > 0
-      ? payload.sub
-      : typeof payload.userId === "string" && payload.userId.length > 0
-        ? payload.userId
-        : typeof payload.riderId === "string" && payload.riderId.length > 0
-          ? payload.riderId
-          : typeof payload.id === "string" && payload.id.length > 0
-            ? payload.id
-            : "";
+  // Prefer subjectId per restro-POS JWT contract, with safe fallbacks.
+  const subjectId =
+    typeof payload.subjectId === "string" && payload.subjectId.length > 0
+      ? payload.subjectId
+      : typeof payload.sub === "string" && payload.sub.length > 0
+        ? payload.sub
+        : typeof payload.userId === "string" && payload.userId.length > 0
+          ? payload.userId
+          : typeof payload.riderId === "string" && payload.riderId.length > 0
+            ? payload.riderId
+            : typeof payload.id === "string" && payload.id.length > 0
+              ? payload.id
+              : "";
 
-  if (!sub) {
-    throw new Error("Invalid or missing token subject claim");
+  if (!subjectId) {
+    throw new Error("Invalid or missing token subjectId claim");
   }
 
   return {
-    sub,
+    subjectId,
     kind: rawKind as UserKind,
     payload,
   };

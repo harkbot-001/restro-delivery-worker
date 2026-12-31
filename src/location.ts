@@ -1,44 +1,60 @@
 import { z } from "zod";
 import { redis } from "./redis.js";
 
-export const RIDER_LOC_TTL_SEC = 300; // 5 minutes
+export const RIDER_LOC_TTL_SEC = 300; // 5 minutes (auto-marks rider offline if pings stop)
 export const DELIVERY_LOC_TTL_SEC = 14_400; // 4 hours
-export const RATE_LIMIT_TTL_SEC = 2; // 1 ping per 2s per rider
+export const RATE_LIMIT_PX_MS = 2_000; // max 1 ping per 2s per rider
+export const MAX_FUTURE_DRIFT_MS = 60_000; // reject timestamps > 60s in future
 export const MAX_ACCURACY_METERS = 100;
 export const MAX_IMPLIED_SPEED_KMH = 120;
 export const DIRTY_SET_KEY = "delivery:dirty";
 
 export const locationPayloadSchema = z.object({
-  deliveryId: z.string().min(1).max(128),
+  deliveryId: z.string().trim().min(1).max(128),
   lat: z.number().finite().min(-90).max(90),
   lng: z.number().finite().min(-180).max(180),
   heading: z.number().finite().min(0).max(360).optional(),
-  speed: z.number().finite().min(0).optional(),
-  accuracy: z.number().finite().min(0).optional(),
-  ts: z.number().int().positive(),
+  speed: z.number().finite().min(0).optional(), // m/s
+  accuracy: z.number().finite().min(0).optional(), // meters
+  ts: z
+    .number()
+    .int()
+    .positive()
+    .refine((val) => val <= Date.now() + MAX_FUTURE_DRIFT_MS, {
+      message: "ts must not be more than 60s in the future",
+    }),
 });
 
 export type LocationInput = z.infer<typeof locationPayloadSchema>;
 
-export interface StoredLocation {
+export interface DeliveryLocation {
   deliveryId: string;
   riderId: string;
   lat: number;
   lng: number;
   heading: number | null;
   speed: number | null;
+  accuracy: number | null;
+  ts: number;
+}
+
+export interface RiderLocation {
+  riderId: string;
+  deliveryId: string;
+  lat: number;
+  lng: number;
+  heading: number | null;
+  speed: number | null;
+  accuracy: number | null;
   ts: number;
 }
 
 export type ProcessLocationResult =
-  | { status: "accepted"; location: StoredLocation }
+  | { status: "accepted" }
+  | { status: "rate_limited" }
   | {
       status: "dropped";
-      reason:
-        | "low_accuracy"
-        | "rate_limited"
-        | "stale_timestamp"
-        | "excessive_speed";
+      reason: "LOW_ACCURACY" | "STALE_PING" | "IMPOSSIBLE_SPEED";
     };
 
 export function riderLocKey(riderId: string): string {
@@ -80,51 +96,55 @@ function haversineDistanceKm(
   return R * c;
 }
 
-function normalizeTimestampMs(ts: number): number {
-  // Normalize 10-digit epoch seconds to milliseconds when needed.
-  return ts < 1_000_000_000_000 ? ts * 1000 : ts;
+function parseOptionalNumber(raw?: string): number | null {
+  if (raw === undefined || raw === "") return null;
+  const num = Number(raw);
+  return Number.isFinite(num) ? num : null;
 }
 
 export async function processLocationPing(
   riderId: string,
   input: LocationInput
 ): Promise<ProcessLocationResult> {
-  if (input.accuracy !== undefined && input.accuracy > MAX_ACCURACY_METERS) {
-    return { status: "dropped", reason: "low_accuracy" };
-  }
-
-  // Enforce max 1 ping per 2s per riderId.
+  // 1. Rate limit: SET rider:ratelimit:{riderId} 1 PX 2000 NX
   const acquired = await redis.set(
     riderRateLimitKey(riderId),
     "1",
-    "EX",
-    RATE_LIMIT_TTL_SEC,
+    "PX",
+    RATE_LIMIT_PX_MS,
     "NX"
   );
   if (acquired !== "OK") {
-    return { status: "dropped", reason: "rate_limited" };
+    return { status: "rate_limited" };
   }
 
+  // 2. Poor GPS fix
+  if (input.accuracy !== undefined && input.accuracy > MAX_ACCURACY_METERS) {
+    return { status: "dropped", reason: "LOW_ACCURACY" };
+  }
+
+  // 3. Stale timestamp & 4. Impossible jump check against previous point
   const dKey = deliveryLocKey(input.deliveryId);
-  const prev = await redis.hmget(dKey, "lat", "lng", "ts");
-  const prevLat = prev[0] !== null ? Number(prev[0]) : NaN;
-  const prevLng = prev[1] !== null ? Number(prev[1]) : NaN;
-  const prevTs = prev[2] !== null ? Number(prev[2]) : NaN;
+  const prev = await redis.hgetall(dKey);
+  if (prev && prev.ts !== undefined && prev.ts !== "") {
+    const prevTs = Number(prev.ts);
+    if (Number.isFinite(prevTs)) {
+      if (input.ts <= prevTs) {
+        return { status: "dropped", reason: "STALE_PING" };
+      }
 
-  if (Number.isFinite(prevTs)) {
-    if (input.ts <= prevTs) {
-      return { status: "dropped", reason: "stale_timestamp" };
-    }
-
-    if (Number.isFinite(prevLat) && Number.isFinite(prevLng)) {
-      const distanceKm = haversineDistanceKm(prevLat, prevLng, input.lat, input.lng);
-      const deltaHours =
-        (normalizeTimestampMs(input.ts) - normalizeTimestampMs(prevTs)) / 3_600_000;
-
-      if (deltaHours > 0) {
-        const impliedSpeedKmh = distanceKm / deltaHours;
-        if (impliedSpeedKmh > MAX_IMPLIED_SPEED_KMH) {
-          return { status: "dropped", reason: "excessive_speed" };
+      const prevLat = Number(prev.lat);
+      const prevLng = Number(prev.lng);
+      if (Number.isFinite(prevLat) && Number.isFinite(prevLng)) {
+        const distanceKm = haversineDistanceKm(
+          prevLat,
+          prevLng,
+          input.lat,
+          input.lng
+        );
+        const elapsedHours = (input.ts - prevTs) / 3_600_000;
+        if (elapsedHours > 0 && distanceKm / elapsedHours > MAX_IMPLIED_SPEED_KMH) {
+          return { status: "dropped", reason: "IMPOSSIBLE_SPEED" };
         }
       }
     }
@@ -132,9 +152,10 @@ export async function processLocationPing(
 
   const headingStr = input.heading !== undefined ? String(input.heading) : "";
   const speedStr = input.speed !== undefined ? String(input.speed) : "";
+  const accuracyStr = input.accuracy !== undefined ? String(input.accuracy) : "";
   const tsStr = String(input.ts);
 
-  const location: StoredLocation = {
+  const broadcastFrame = {
     deliveryId: input.deliveryId,
     riderId,
     lat: input.lat,
@@ -153,7 +174,9 @@ export async function processLocationPing(
     lng: String(input.lng),
     heading: headingStr,
     speed: speedStr,
+    accuracy: accuracyStr,
     ts: tsStr,
+    deliveryId: input.deliveryId,
   });
   pipeline.expire(rKey, RIDER_LOC_TTL_SEC);
 
@@ -162,23 +185,49 @@ export async function processLocationPing(
     lng: String(input.lng),
     heading: headingStr,
     speed: speedStr,
+    accuracy: accuracyStr,
     ts: tsStr,
     riderId,
   });
   pipeline.expire(dKey, DELIVERY_LOC_TTL_SEC);
 
   pipeline.sadd(DIRTY_SET_KEY, input.deliveryId);
-  pipeline.expire(DIRTY_SET_KEY, DELIVERY_LOC_TTL_SEC);
-
-  pipeline.publish(channel, JSON.stringify(location));
+  pipeline.publish(channel, JSON.stringify(broadcastFrame));
   await pipeline.exec();
 
-  return { status: "accepted", location };
+  return { status: "accepted" };
+}
+
+export async function getRiderLocation(
+  riderId: string
+): Promise<RiderLocation | null> {
+  const raw = await redis.hgetall(riderLocKey(riderId));
+  if (!raw || Object.keys(raw).length === 0) {
+    return null;
+  }
+
+  const lat = Number(raw.lat);
+  const lng = Number(raw.lng);
+  const ts = Number(raw.ts);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng) || !Number.isFinite(ts)) {
+    return null;
+  }
+
+  return {
+    riderId,
+    deliveryId: raw.deliveryId ?? "",
+    lat,
+    lng,
+    heading: parseOptionalNumber(raw.heading),
+    speed: parseOptionalNumber(raw.speed),
+    accuracy: parseOptionalNumber(raw.accuracy),
+    ts,
+  };
 }
 
 export async function getDeliveryLocation(
   deliveryId: string
-): Promise<StoredLocation | null> {
+): Promise<DeliveryLocation | null> {
   const raw = await redis.hgetall(deliveryLocKey(deliveryId));
   if (!raw || Object.keys(raw).length === 0) {
     return null;
@@ -187,7 +236,6 @@ export async function getDeliveryLocation(
   const lat = Number(raw.lat);
   const lng = Number(raw.lng);
   const ts = Number(raw.ts);
-
   if (!Number.isFinite(lat) || !Number.isFinite(lng) || !Number.isFinite(ts)) {
     return null;
   }
@@ -197,8 +245,16 @@ export async function getDeliveryLocation(
     riderId: raw.riderId ?? "",
     lat,
     lng,
-    heading: raw.heading !== undefined && raw.heading !== "" ? Number(raw.heading) : null,
-    speed: raw.speed !== undefined && raw.speed !== "" ? Number(raw.speed) : null,
+    heading: parseOptionalNumber(raw.heading),
+    speed: parseOptionalNumber(raw.speed),
+    accuracy: parseOptionalNumber(raw.accuracy),
     ts,
   };
+}
+
+export async function clearDeliveryLocation(deliveryId: string): Promise<void> {
+  const pipeline = redis.pipeline();
+  pipeline.del(deliveryLocKey(deliveryId));
+  pipeline.srem(DIRTY_SET_KEY, deliveryId);
+  await pipeline.exec();
 }
